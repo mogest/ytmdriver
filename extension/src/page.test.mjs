@@ -16,6 +16,7 @@ for (const name of ['shuffle', 'autoplay']) {
         let clicks = 0
         control = {
           getAttribute: () => String(state),
+          hasAttribute: () => state,
           click() { state = !state; clicks++ },
         }
         commands[name]({ enabled })

@@ -36,10 +36,9 @@ function find<T extends Element>(selector: string): T {
   return el
 }
 
-const button = (label: string) => find<HTMLButtonElement>(`ytmusic-miniplayer button[aria-label="${label}"]`)
-const slider = (label: string) => find<HTMLInputElement>(`ytmusic-miniplayer input[aria-label="${label}"]`)
+const button = (label: string) => find<HTMLButtonElement>(`ytmusic-player-bar button[aria-label="${label}"]`)
+const slider = (label: string) => find<HTMLElement & { value: number; max: number }>(`ytmusic-player-bar tp-yt-paper-slider[aria-label="${label}"]`)
 
-const SHUFFLE = 'ytmusic-miniplayer button[aria-label="Shuffle"]'
 // The Autoplay switch is at the top of the queue.
 const AUTOPLAY = 'tp-yt-paper-toggle-button#automix'
 
@@ -48,15 +47,16 @@ function pressed(selector: string) {
   return el && el.getAttribute('aria-pressed') === 'true'
 }
 
+const shuffled = () => document.querySelector('ytmusic-player-bar')?.hasAttribute('shuffle-on') ?? null
+
 // An omitted state keeps the interactive player's toggle behaviour.
-function setPressed(selector: string, enabled: unknown) {
+function toggle(el: HTMLElement, on: boolean | null, enabled: unknown) {
   if (enabled !== undefined && typeof enabled !== 'boolean') throw new Error('enabled: expected a boolean')
-  const el = find<HTMLElement>(selector)
-  if (enabled === undefined || pressed(selector) !== enabled) el.click()
+  if (enabled === undefined || on !== enabled) el.click()
 }
 
-const playing = () => document.querySelector('ytmusic-miniplayer button[aria-label="Pause"]') !== null
-const position = () => Number(slider('Seek slider').value)
+const playing = () => document.querySelector('ytmusic-player-bar button[aria-label="Pause"]') !== null
+const position = () => slider('Seek slider').value
 const title = () => navigator.mediaSession.metadata?.title ?? null
 
 // The title of the track to pause at the end of.
@@ -67,7 +67,7 @@ let stopAfter: string | null = null
 document.addEventListener(
   'timeupdate',
   () => {
-    if (stopAfter && playing() && (title() !== stopAfter || Number(slider('Seek slider').max) - position() < 1)) {
+    if (stopAfter && playing() && (title() !== stopAfter || slider('Seek slider').max - position() < 1)) {
       stopAfter = null
       button('Pause').click()
     }
@@ -81,8 +81,8 @@ const PREVIOUS_RESTARTS_AFTER = 5
 function setRange(label: string, value: unknown) {
   if (typeof value !== 'number' || !isFinite(value)) throw new Error(`${label}: expected a number, got ${value}`)
   const input = slider(label)
-  input.value = String(value)
-  input.dispatchEvent(new Event('input', { bubbles: true }))
+  input.value = value
+  input.dispatchEvent(new Event('change', { bubbles: true }))
 }
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
@@ -107,6 +107,7 @@ const seconds = (clock: string) => clock.split(':').reduce((total, part) => tota
 const text = (el: Element, selector: string) => el.querySelector(selector)?.textContent?.trim().replace(/\s+/g, ' ') ?? ''
 
 const visible = (selector: string) => [...document.querySelectorAll(selector)].filter(el => el.checkVisibility())
+const visibleIn = (el: Element, selector: string) => [...el.querySelectorAll<HTMLElement>(selector)].find(e => e.checkVisibility())
 
 const guideEntries = () => [...document.querySelectorAll('ytmusic-guide-entry-renderer')]
 const chipLink = (label: string) =>
@@ -155,8 +156,10 @@ async function navigateToAlbums() {
 const SEARCH_RESULTS = 'ytmusic-tabbed-search-results-renderer'
 
 // The results page reuses its elements for a new search, hiding those it doesn't need, e.g. the songs under an
-// artist when the top result is a song.
-const searchResults = () => visible(`${SEARCH_RESULTS} ytmusic-responsive-list-item-renderer`)
+// artist when the top result is a song, and hiding a top result card's controls that its new result lacks. The card
+// has its own content apart from the songs under it.
+const searchResults = () =>
+  visible(`${SEARCH_RESULTS} ytmusic-card-shelf-renderer .card-content-container, ${SEARCH_RESULTS} ytmusic-responsive-list-item-renderer`)
 
 // Search filters and the chips that apply them.
 const SEARCH_FILTERS: Record<string, string> = { songs: 'Songs', albums: 'Albums', videos: 'Videos', playlists: 'Community playlists' }
@@ -209,7 +212,7 @@ async function closeMenu() {
 async function saveToPlaylist(playlist: unknown) {
   if (!title()) throw new Error('nothing playing')
   await closeMenu()
-  button('MORE').click()
+  button('Action menu').click()
   const save = () => visible('ytmusic-menu-popup-renderer #items > *').find(i => text(i, 'a') === 'Save to playlist')?.querySelector('a')
   await waitFor(() => !!save())
   const saved = `Saved to ${playlist} Change`
@@ -268,17 +271,19 @@ async function libraryElement(kind: unknown, key: unknown) {
   return item
 }
 
-// Adding to an empty queue starts playing it. Artists have no Add to queue.
+// Adding to an empty queue starts playing it. Artists have no Add to queue, and album and artist top result cards
+// have no menu.
 async function queueResult(key: unknown) {
   const result = await libraryElement('search', key)
+  const cantAdd = () => new Error(`can't add to queue: ${text(result, '.title')}`)
   await closeMenu()
-  const menu = result.querySelector<HTMLElement>('button[aria-label="Action menu"]')
-  if (!menu) throw new Error(`YouTube Music element not found: menu for ${key}`)
+  const menu = visibleIn(result, 'button[aria-label="Action menu"]')
+  if (!menu) throw cantAdd()
   menu.click()
   const add = () => visible('ytmusic-menu-popup-renderer #items > *').find(i => text(i, '.text') === 'Add to queue') as HTMLElement | undefined
   await waitFor(() => !!add()).catch(async () => {
     await closeMenu()
-    throw new Error(`can't add to queue: ${text(result, '.title')}`)
+    throw cantAdd()
   })
   const count = toasts().length
   add()!.click()
@@ -304,8 +309,8 @@ export const commands: Record<string, (args: Record<string, unknown>) => unknown
     if (playing()) button('Pause').click()
   },
   toggle: () => button(playing() ? 'Pause' : 'Play').click(),
-  shuffle: ({ enabled }) => setPressed(SHUFFLE, enabled),
-  autoplay: ({ enabled }) => setPressed(AUTOPLAY, enabled),
+  shuffle: ({ enabled }) => toggle(button('Shuffle'), shuffled(), enabled),
+  autoplay: ({ enabled }) => toggle(find(AUTOPLAY), pressed(AUTOPLAY), enabled),
   'stop-after': () => {
     stopAfter = stopAfter ? null : title()
   },
@@ -334,7 +339,7 @@ export const commands: Record<string, (args: Record<string, unknown>) => unknown
   play_queue_item: ({ index, title }) => playQueueItem(index, title),
   play_item: async ({ kind, key }) => {
     const item = await libraryElement(kind, key)
-    const playButton = () => item.querySelector<HTMLElement>('ytmusic-play-button-renderer')
+    const playButton = () => visibleIn(item, 'ytmusic-play-button-renderer')
     // The album grid only adds Play buttons to cards once the page has scrolled near them.
     if (!playButton()) {
       item.scrollIntoView({ block: 'center' })
@@ -357,12 +362,13 @@ export function readState(): State {
     album: metadata?.album ?? null,
     artworkUrl: metadata?.artwork.at(-1)?.src ?? null,
     state: video.ended ? 'ended' : video.paused ? 'paused' : video.readyState < 3 ? 'buffering' : 'playing',
-    position: Number(seek.value),
-    duration: Number(seek.max),
+    position: seek.value,
+    duration: seek.max,
     at: Date.now(),
-    volume: Math.round(video.volume * 100),
-    liked: pressed('ytmusic-miniplayer button[aria-label^="like this video"]'),
-    shuffle: pressed(SHUFFLE),
+    // Not video.volume: the slider maps onto it along a curve.
+    volume: slider('Volume').value,
+    liked: pressed('ytmusic-player-bar button[aria-label="Like"]'),
+    shuffle: shuffled(),
     autoplay: pressed(AUTOPLAY),
     stopAfter: stopAfter !== null,
     queue: [...queueItems()].map(item => ({
